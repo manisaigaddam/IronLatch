@@ -1,0 +1,11 @@
+{
+  "name": "zcash-m1-shamir-smoke",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test smoke.test.mjs"
+  },
+  "dependencies": {
+    "shamir-secret-sharing": "0.0.4"
+  }
+}

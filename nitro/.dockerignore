@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!enclave.py
+!protocol.py
+!kms.json
+!owner-public.json
+!payload/
+!payload/**

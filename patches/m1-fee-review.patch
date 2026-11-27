@@ -1,0 +1,186 @@
+diff --git a/src/commands/pczt/sign_shared_test.rs b/src/commands/pczt/sign_shared_test.rs
+--- a/src/commands/pczt/sign_shared_test.rs
++++ b/src/commands/pczt/sign_shared_test.rs
+@@ -16,7 +16,7 @@
+ };
+ use rand::{rand_core::UnwrapErr, rngs::SysRng};
+ use secrecy::Zeroize;
+-use zcash_keys::{address::UnifiedAddress, keys::UnifiedSpendingKey};
++use zcash_keys::{address::UnifiedAddress, keys::{UnifiedFullViewingKey, UnifiedSpendingKey}};
+ use zcash_protocol::consensus::{NetworkConstants, Parameters};
+ 
+ use crate::data::Network;
+@@ -35,8 +35,12 @@
+     value: u64,
+ 
+     /// The exact approved fee in zatoshis.
+-    #[arg(long)]
+-    fee: u64,
++    #[arg(long, required_unless_present = "review_fvk")]
++    fee: Option<u64>,
++
++    /// Review with the testnet viewing key and return the fee without spending entropy.
++    #[arg(long, conflicts_with = "fee")]
++    review_fvk: Option<String>,
+ }
+ 
+ impl Command {
+@@ -46,36 +50,28 @@
+         let destination = UnifiedAddress::decode(&params, &self.recipient)
+             .map_err(|e| anyhow!("Invalid public-testnet Unified Address: {e}"))?;
+         let recipient = destination.orchard().context("Expected an Orchard receiver")?;
+-        let (account, pczt) = read_request(&params)?;
+-        ensure!(
+-            *pczt.global().tx_version() == 6
+-                && *pczt.global().coin_type() == params.network_type().coin_type(),
+-            "Expected a V6 public-testnet PCZT",
+-        );
+-        ensure!(
+-            pczt.transparent().inputs().is_empty()
+-                && pczt.transparent().outputs().is_empty()
+-                && pczt.sapling().spends().is_empty()
+-                && pczt.sapling().outputs().is_empty()
+-                && pczt.orchard().actions().is_empty(),
+-            "This lab signer accepts Ironwood-only transfers",
+-        );
+-
++        let stdin = io::stdin();
++        ensure!(!stdin.is_terminal(), "Pipe the binary PCZT or the signing request into stdin");
++        let mut input = stdin.lock();
++        if let Some(encoded_fvk) = self.review_fvk {
++            let ufvk = UnifiedFullViewingKey::decode(&params, &encoded_fvk)
++                .map_err(|e| anyhow!("Invalid lab viewing key: {e:?}"))?;
++            let fvk = ufvk.orchard().context("Missing Orchard viewing key")?;
++            let (_, _, fee) = review_payment(read_pczt(input)?, &params, fvk, recipient, self.value)?;
++            println!("{fee}");
++            return Ok(());
++        }
++
++        let expected_fee = self.fee.context("Missing approved fee")?;
++        let account = read_account(&mut input, &params)?;
+         let spending_key = account.orchard().context("Missing Orchard spending key")?;
+         let fvk = FullViewingKey::from(spending_key);
+-        ensure!(fvk.scope_for_address(recipient).is_none(), "Expected an independent recipient");
+-        let mut spend_indexes = Vec::new();
+-        let pczt = Verifier::new(pczt)
+-            .with_ironwood(|bundle| {
+-                spend_indexes = verify_payment(bundle, &fvk, recipient, self.value, self.fee)
+-                    .map_err(OrchardError::Custom)?;
+-                Ok(())
+-            })
+-            .map_err(|e: OrchardError<anyhow::Error>| match e {
+-                OrchardError::Custom(error) => error,
+-                other => anyhow!("Could not verify Ironwood PCZT: {other:?}"),
+-            })?
+-            .finish();
++        let (pczt, spend_indexes, fee) =
++            review_payment(read_pczt(input)?, &params, &fvk, recipient, self.value)?;
++        ensure!(
++            fee == expected_fee,
++            "Approved fee was {expected_fee} zatoshis, but the PCZT fee is {fee} zatoshis",
++        );
+ 
+         let mut signer = Signer::new(pczt).map_err(|e| anyhow!("PCZT signer: {e:?}"))?;
+         let authorizing_key = SpendAuthorizingKey::from(spending_key);
+@@ -89,10 +85,7 @@
+     }
+ }
+ 
+-fn read_request(params: &Network) -> anyhow::Result<(UnifiedSpendingKey, Pczt)> {
+-    let stdin = io::stdin();
+-    ensure!(!stdin.is_terminal(), "Pipe 32 entropy bytes followed by the approved PCZT");
+-    let mut input = stdin.lock();
++fn read_account(input: &mut impl Read, params: &Network) -> anyhow::Result<UnifiedSpendingKey> {
+     let mut entropy = vec![0u8; ENTROPY_LEN];
+     if let Err(error) = input.read_exact(&mut entropy) {
+         entropy.zeroize();
+@@ -100,14 +93,56 @@
+     }
+     let mnemonic = Mnemonic::<English>::from_entropy(entropy)
+         .map_err(|e| anyhow!("Invalid test entropy: {e}"))?;
+-    let mut pczt_bytes = Vec::new();
+-    input.take(MAX_PCZT_BYTES + 1).read_to_end(&mut pczt_bytes)?;
+-    ensure!(pczt_bytes.len() as u64 <= MAX_PCZT_BYTES, "PCZT exceeds the lab input limit");
+-    let pczt = Pczt::parse(&pczt_bytes).map_err(|e| anyhow!("Invalid PCZT: {e:?}"))?;
+     let mut seed = mnemonic.to_seed("");
+     let account = UnifiedSpendingKey::from_seed(params, &seed, zip32::AccountId::ZERO);
+     seed.zeroize();
+-    Ok((account.map_err(|e| anyhow!("Derive testnet account: {e}"))?, pczt))
++    account.map_err(|e| anyhow!("Derive testnet account: {e}"))
++}
++
++fn read_pczt(input: impl Read) -> anyhow::Result<Pczt> {
++    let mut bytes = Vec::new();
++    input.take(MAX_PCZT_BYTES + 1).read_to_end(&mut bytes)?;
++    ensure!(bytes.len() as u64 <= MAX_PCZT_BYTES, "PCZT exceeds the lab input limit");
++    Pczt::parse(&bytes).map_err(|e| anyhow!("Invalid PCZT: {e:?}"))
++}
++
++fn review_payment(
++    pczt: Pczt,
++    params: &Network,
++    fvk: &FullViewingKey,
++    recipient: &Address,
++    expected_value: u64,
++) -> anyhow::Result<(Pczt, Vec<usize>, u64)> {
++    ensure!(
++        *pczt.global().tx_version() == 6
++            && *pczt.global().coin_type() == params.network_type().coin_type(),
++        "Expected a V6 public-testnet PCZT",
++    );
++    ensure!(
++        pczt.transparent().inputs().is_empty()
++            && pczt.transparent().outputs().is_empty()
++            && pczt.sapling().spends().is_empty()
++            && pczt.sapling().outputs().is_empty()
++            && pczt.orchard().actions().is_empty(),
++        "This lab signer accepts Ironwood-only transfers",
++    );
++
++    ensure!(fvk.scope_for_address(recipient).is_none(), "Expected an independent recipient");
++
++    let mut reviewed = None;
++    let pczt = Verifier::new(pczt)
++        .with_ironwood(|bundle| {
++            reviewed = Some(verify_payment(bundle, fvk, recipient, expected_value)
++                .map_err(OrchardError::Custom)?);
++            Ok(())
++        })
++        .map_err(|e: OrchardError<anyhow::Error>| match e {
++            OrchardError::Custom(error) => error,
++            other => anyhow!("Could not verify Ironwood PCZT: {other:?}"),
++        })?
++        .finish();
++    let (indexes, fee) = reviewed.context("Missing verified Ironwood payment")?;
++    Ok((pczt, indexes, fee))
+ }
+ 
+ fn verify_payment(
+@@ -115,8 +150,7 @@
+     fvk: &FullViewingKey,
+     recipient: &Address,
+     expected_value: u64,
+-    expected_fee: u64,
+-) -> anyhow::Result<Vec<usize>> {
++) -> anyhow::Result<(Vec<usize>, u64)> {
+     let version = *bundle.bundle_version();
+     let outgoing = fvk.to_ovk(Scope::External);
+     let change_key = PreparedIncomingViewingKey::new(&fvk.to_ivk(Scope::Internal));
+@@ -175,10 +209,12 @@
+         );
+     }
+     ensure!(real_spends > 0 && external_outputs == 1, "Expected a real spend and one payment");
++    let bundle_balance = i64::try_from(*bundle.value_sum())
++        .map_err(|e| anyhow!("Invalid Ironwood value balance: {e:?}"))?;
+     ensure!(
+-        balance == i128::from(expected_fee)
+-            && i64::try_from(*bundle.value_sum()).ok().map(i128::from) == Some(balance),
+-        "Fee differs from approval",
++        balance == i128::from(bundle_balance),
++        "Ironwood value balance {bundle_balance} differs from the action totals {balance}",
+     );
+-    Ok(sign_indexes)
+-}
++    let fee = u64::try_from(bundle_balance).context("Expected a nonnegative Ironwood fee")?;
++    Ok((sign_indexes, fee))
++}

@@ -1,0 +1,223 @@
+diff --git a/src/commands/pczt.rs b/src/commands/pczt.rs
+index cd6c3d7..2b19dcb 100644
+--- a/src/commands/pczt.rs
++++ b/src/commands/pczt.rs
+@@ -15,6 +15,7 @@ pub(crate) mod send;
+ pub(crate) mod send_without_storing;
+ pub(crate) mod shield;
+ pub(crate) mod sign;
++pub(crate) mod sign_shared_test;
+ pub(crate) mod update_with_derivation;
+ pub(crate) mod update_with_signature;
+ 
+@@ -47,6 +48,8 @@ pub(crate) enum Command {
+     Prove(prove::Command),
+     /// Apply signatures to a PCZT
+     Sign(sign::Command),
++    /// Sign a reviewed single-recipient public-testnet Ironwood PCZT from lab entropy.
++    SignSharedTest(sign_shared_test::Command),
+     /// Adds an externally-created signature to a PCZT
+     UpdateWithSignature(update_with_signature::Command),
+     /// Combine two PCZTs
+diff --git a/src/commands/pczt/sign_shared_test.rs b/src/commands/pczt/sign_shared_test.rs
+new file mode 100644
+index 0000000..b501f40
+--- /dev/null
++++ b/src/commands/pczt/sign_shared_test.rs
+@@ -0,0 +1,184 @@
++//! Restricted Ironwood signer for the disposable public-testnet split-share lab.
++
++use std::io::{self, IsTerminal, Read, Write};
++
++use anyhow::{Context, anyhow, ensure};
++use bip0039::{English, Mnemonic};
++use clap::Args;
++use orchard::{
++    Address,
++    keys::{FullViewingKey, PreparedIncomingViewingKey, Scope, SpendAuthorizingKey},
++    pczt::Bundle,
++};
++use pczt::{
++    Pczt,
++    roles::{signer::Signer, verifier::{OrchardError, Verifier}},
++};
++use rand::{rand_core::UnwrapErr, rngs::SysRng};
++use secrecy::Zeroize;
++use zcash_keys::{address::UnifiedAddress, keys::UnifiedSpendingKey};
++use zcash_protocol::consensus::{NetworkConstants, Parameters};
++
++use crate::data::Network;
++
++const ENTROPY_LEN: usize = 32;
++const MAX_PCZT_BYTES: u64 = 1_048_576;
++
++#[derive(Debug, Args)]
++pub(crate) struct Command {
++    /// The approved public-testnet Unified Address.
++    #[arg(long)]
++    recipient: String,
++
++    /// The approved payment amount in zatoshis.
++    #[arg(long)]
++    value: u64,
++
++    /// The exact approved fee in zatoshis.
++    #[arg(long)]
++    fee: u64,
++}
++
++impl Command {
++    pub(crate) fn run(self) -> anyhow::Result<()> {
++        let params = Network::Test;
++        ensure!(self.value > 0, "Payment must be positive");
++        let destination = UnifiedAddress::decode(&params, &self.recipient)
++            .map_err(|e| anyhow!("Invalid public-testnet Unified Address: {e}"))?;
++        let recipient = destination.orchard().context("Expected an Orchard receiver")?;
++        let (account, pczt) = read_request(&params)?;
++        ensure!(
++            *pczt.global().tx_version() == 6
++                && *pczt.global().coin_type() == params.network_type().coin_type(),
++            "Expected a V6 public-testnet PCZT",
++        );
++        ensure!(
++            pczt.transparent().inputs().is_empty()
++                && pczt.transparent().outputs().is_empty()
++                && pczt.sapling().spends().is_empty()
++                && pczt.sapling().outputs().is_empty()
++                && pczt.orchard().actions().is_empty(),
++            "This lab signer accepts Ironwood-only transfers",
++        );
++
++        let spending_key = account.orchard().context("Missing Orchard spending key")?;
++        let fvk = FullViewingKey::from(spending_key);
++        ensure!(fvk.scope_for_address(recipient).is_none(), "Expected an independent recipient");
++        let mut spend_indexes = Vec::new();
++        let pczt = Verifier::new(pczt)
++            .with_ironwood(|bundle| {
++                spend_indexes = verify_payment(bundle, &fvk, recipient, self.value, self.fee)
++                    .map_err(OrchardError::Custom)?;
++                Ok(())
++            })
++            .map_err(|e: OrchardError<anyhow::Error>| match e {
++                OrchardError::Custom(error) => error,
++                other => anyhow!("Could not verify Ironwood PCZT: {other:?}"),
++            })?
++            .finish();
++
++        let mut signer = Signer::new(pczt).map_err(|e| anyhow!("PCZT signer: {e:?}"))?;
++        let authorizing_key = SpendAuthorizingKey::from(spending_key);
++        for index in spend_indexes {
++            signer.sign_ironwood(UnwrapErr(SysRng), index, &authorizing_key)
++                .map_err(|e| anyhow!("Ironwood signature failed: {e:?}"))?;
++        }
++        let signed = signer.finish().serialize().map_err(|e| anyhow!("Encode signed PCZT: {e:?}"))?;
++        io::stdout().lock().write_all(&signed)?;
++        Ok(())
++    }
++}
++
++fn read_request(params: &Network) -> anyhow::Result<(UnifiedSpendingKey, Pczt)> {
++    let stdin = io::stdin();
++    ensure!(!stdin.is_terminal(), "Pipe 32 entropy bytes followed by the approved PCZT");
++    let mut input = stdin.lock();
++    let mut entropy = vec![0u8; ENTROPY_LEN];
++    if let Err(error) = input.read_exact(&mut entropy) {
++        entropy.zeroize();
++        return Err(error).context("Reading test entropy");
++    }
++    let mnemonic = Mnemonic::<English>::from_entropy(entropy)
++        .map_err(|e| anyhow!("Invalid test entropy: {e}"))?;
++    let mut pczt_bytes = Vec::new();
++    input.take(MAX_PCZT_BYTES + 1).read_to_end(&mut pczt_bytes)?;
++    ensure!(pczt_bytes.len() as u64 <= MAX_PCZT_BYTES, "PCZT exceeds the lab input limit");
++    let pczt = Pczt::parse(&pczt_bytes).map_err(|e| anyhow!("Invalid PCZT: {e:?}"))?;
++    let mut seed = mnemonic.to_seed("");
++    let account = UnifiedSpendingKey::from_seed(params, &seed, zip32::AccountId::ZERO);
++    seed.zeroize();
++    Ok((account.map_err(|e| anyhow!("Derive testnet account: {e}"))?, pczt))
++}
++
++fn verify_payment(
++    bundle: &Bundle,
++    fvk: &FullViewingKey,
++    recipient: &Address,
++    expected_value: u64,
++    expected_fee: u64,
++) -> anyhow::Result<Vec<usize>> {
++    let version = *bundle.bundle_version();
++    let outgoing = fvk.to_ovk(Scope::External);
++    let change_key = PreparedIncomingViewingKey::new(&fvk.to_ivk(Scope::Internal));
++    let mut real_spends = 0;
++    let mut sign_indexes = Vec::new();
++    let mut external_outputs = 0;
++    let mut balance = 0i128;
++
++    bundle.verify_cross_address_restriction()
++        .map_err(|e| anyhow!("Ironwood address restriction: {e:?}"))?;
++    for (index, action) in bundle.actions().iter().enumerate() {
++        let spend = action.spend();
++        let output = action.output();
++        let input_value = spend.value().context("Missing input value")?.inner();
++        let output_value = output.value().context("Missing output value")?.inner();
++
++        action.verify_cv_net().map_err(|e| anyhow!("Invalid action value commitment: {e:?}"))?;
++        balance += i128::from(input_value) - i128::from(output_value);
++        if input_value != 0 || spend.spend_auth_sig().is_none() {
++            if input_value != 0 {
++                real_spends += 1;
++            }
++            ensure!(
++                fvk.scope_for_address(spend.recipient().as_ref().context("Missing spend receiver")?).is_some(),
++                "Spend does not belong to the approved account",
++            );
++            spend.verify_nullifier(Some(fvk))
++                .map_err(|e| anyhow!("Spend does not match the account: {e:?}"))?;
++            spend.verify_rk(Some(fvk))
++                .map_err(|e| anyhow!("Invalid spend verification key: {e:?}"))?;
++            sign_indexes.push(index);
++        }
++
++        if output_value == 0 {
++            continue;
++        }
++        output.verify_note_commitment(spend)
++            .map_err(|e| anyhow!("Invalid output commitment: {e:?}"))?;
++        let output_address = output.recipient().as_ref().context("Missing output receiver")?;
++        let decrypted = if output_address == recipient {
++            external_outputs += 1;
++            ensure!(output_value == expected_value, "Payment amount differs from approval");
++            action.recover_output_with_ovk(&outgoing, version)
++        } else {
++            ensure!(
++                fvk.scope_for_address(output_address) == Some(Scope::Internal),
++                "Unexpected external output",
++            );
++            action.decrypt_output_with_ivk(&change_key, version)
++        }
++        .map_err(|e| anyhow!("Unsupported note encryption: {e:?}"))?;
++        let (note, decrypted_address, _) = decrypted.context("Could not verify output ciphertext")?;
++        ensure!(
++            &decrypted_address == output_address && note.value().inner() == output_value,
++            "Ciphertext receiver or value differs from reviewed output",
++        );
++    }
++    ensure!(real_spends > 0 && external_outputs == 1, "Expected a real spend and one payment");
++    ensure!(
++        balance == i128::from(expected_fee)
++            && i64::try_from(*bundle.value_sum()).ok().map(i128::from) == Some(balance),
++        "Fee differs from approval",
++    );
++    Ok(sign_indexes)
++}
+diff --git a/src/main.rs b/src/main.rs
+index 6a2b852..048827e 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -217,6 +217,7 @@ fn main() -> Result<(), anyhow::Error> {
+                 commands::pczt::Command::PlanBatches(command) => command.run(),
+                 commands::pczt::Command::Prove(command) => command.run(wallet_dir).await,
+                 commands::pczt::Command::Sign(command) => command.run(wallet_dir).await,
++                commands::pczt::Command::SignSharedTest(command) => command.run(),
+                 commands::pczt::Command::UpdateWithSignature(command) => command.run().await,
+                 commands::pczt::Command::Combine(command) => command.run().await,
+                 commands::pczt::Command::Extract(command) => command.run().await,

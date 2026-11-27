@@ -1,0 +1,104 @@
+diff --git a/src/commands/wallet/derive_address.rs b/src/commands/wallet/derive_address.rs
+index 4b2115f..44c0076 100644
+--- a/src/commands/wallet/derive_address.rs
++++ b/src/commands/wallet/derive_address.rs
+@@ -6,6 +6,8 @@
+ //! a chain exists (zebra needs it as its coinbase `miner_address` at launch), keeping the funder on
+ //! a single chain so its wallet birthday anchor stays valid.
+ 
++use std::io::{self, IsTerminal, Read};
++
+ use anyhow::anyhow;
+ use bip0039::{English, Mnemonic};
+ use clap::Args;
+@@ -15,14 +17,20 @@ use zcash_keys::{
+     keys::{UnifiedAddressRequest, UnifiedSpendingKey},
+ };
+ 
++use zip32::fingerprint::SeedFingerprint;
++
+ use crate::data::Network;
+ 
+ // Options accepted for the `derive-address` command
+ #[derive(Debug, Args)]
+ pub(crate) struct Command {
+     /// The mnemonic phrase to derive from.
+-    #[arg(long)]
+-    mnemonic: String,
++    #[arg(long, required_unless_present = "test_entropy_stdin")]
++    mnemonic: Option<String>,
++
++    /// Read 32 bytes of disposable BIP-39 entropy from stdin and print testnet account metadata.
++    #[arg(long, conflicts_with = "mnemonic")]
++    test_entropy_stdin: bool,
+ 
+     /// The network: "main", "test" or "regtest".
+     #[arg(short, long)]
+@@ -37,25 +45,60 @@ impl Command {
+         // irrelevant here.
+         let params = self.network;
+ 
+-        let mnemonic = <Mnemonic<English>>::from_phrase(self.mnemonic.trim())
+-            .map_err(|e| anyhow!("invalid mnemonic: {e}"))?;
++        let mnemonic = if self.test_entropy_stdin {
++            if !matches!(&params, Network::Test) {
++                return Err(anyhow!("Stdin entropy is available only on public testnet"));
++            }
++            read_test_entropy()?
++        } else {
++            let phrase = self.mnemonic.as_deref().ok_or_else(|| anyhow!("Missing mnemonic"))?;
++            <Mnemonic<English>>::from_phrase(phrase.trim())
++                .map_err(|e| anyhow!("invalid mnemonic: {e}"))?
++        };
+         let mut seed = mnemonic.to_seed("");
+-        let usk = UnifiedSpendingKey::from_seed(&params, &seed, zip32::AccountId::ZERO)
+-            .map_err(|e| anyhow!("failed to derive spending key: {e}"))?;
++        let fingerprint = if self.test_entropy_stdin {
++            SeedFingerprint::from_seed(&seed)
++        } else {
++            None
++        };
++        let account = UnifiedSpendingKey::from_seed(&params, &seed, zip32::AccountId::ZERO);
+         seed.zeroize();
++        let usk = account.map_err(|e| anyhow!("failed to derive spending key: {e}"))?;
++        let ufvk = usk.to_unified_full_viewing_key();
+ 
+         // The default address of the first account — exactly what `create_account` produces and
+         // what the wallet scans, so a coinbase mined to this transparent receiver is detected.
+-        let (ua, _) = usk
+-            .to_unified_full_viewing_key()
++        let (ua, _) = ufvk
+             .default_address(UnifiedAddressRequest::AllAvailableKeys)
+             .map_err(|e| anyhow!("failed to derive default address: {e}"))?;
+ 
+         println!("Unified Address: {}", ua.encode(&params));
+-        if let Some(taddr) = ua.transparent() {
++        if self.test_entropy_stdin {
++            let fingerprint = fingerprint.ok_or_else(|| anyhow!("Invalid seed fingerprint"))?;
++            println!("UFVK: {}", ufvk.encode(&params)?);
++            println!("Seed fingerprint: {}", hex::encode(fingerprint.to_bytes()));
++        } else if let Some(taddr) = ua.transparent() {
+             println!("Transparent Address: {}", taddr.encode(&params));
+         }
+ 
+         Ok(())
+     }
+ }
++
++fn read_test_entropy() -> anyhow::Result<Mnemonic<English>> {
++    let stdin = io::stdin();
++    if stdin.is_terminal() {
++        return Err(anyhow!("Supply test entropy through a pipe"));
++    }
++    let mut entropy = Vec::with_capacity(33);
++    let read = stdin.lock().take(33).read_to_end(&mut entropy);
++    if let Err(error) = read {
++        entropy.zeroize();
++        return Err(error.into());
++    }
++    if entropy.len() != 32 {
++        entropy.zeroize();
++        return Err(anyhow!("Expected exactly 32 bytes of test entropy"));
++    }
++    Mnemonic::from_entropy(entropy).map_err(|e| anyhow!("invalid test entropy: {e}"))
++}
